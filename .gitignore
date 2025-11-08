@@ -25,3 +25,5 @@ barrier
 .DS_Store
 *.dSYM
 *.pcap
+.Lab Report
+book-riscv-rev4.pdf
