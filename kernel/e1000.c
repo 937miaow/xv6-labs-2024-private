@@ -101,8 +101,58 @@ e1000_transmit(char *buf, int len)
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after send completes.
   //
+  acquire(&e1000_lock);
 
+  // Obtaining the Current Position
+  int idx = regs[E1000_TDT];
   
+  // Check Overflow
+  if((tx_ring[idx].status & E1000_TXD_STAT_DD) == 0){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // // Release Old Resources
+  // if (tx_bufs[idx])
+  // {
+  //   kfree(tx_bufs[idx]);
+  //   tx_bufs[idx] = 0;
+  // }
+
+  // By Gemini
+  // 积极清理 (Aggressive Cleanup)
+  // 顺便检查一下环里其他位置，如果有已经发完的包，现在就释放掉！
+  // 这样可以大大减少“滞留”在驱动里的内存页数量。
+  for (int i = 0; i < TX_RING_SIZE; i++)
+  {
+    if (tx_bufs[i] && (tx_ring[i].status & E1000_TXD_STAT_DD))
+    {
+      kfree(tx_bufs[i]);
+      tx_bufs[i] = 0;
+    }
+  }
+
+  // Insert new data
+  // 告诉网卡新数据在内存的什么地方，有多长
+  tx_ring[idx].addr = (uint64)buf;
+  tx_ring[idx].length = len;
+
+  // 清除旧的状态位
+  tx_ring[idx].status = 0;
+
+  // 设置命令位
+  // EOP (End Of Packet): 这是包的结尾
+  // RS (Report Status): 这一点至关重要！告诉网卡发完后设置状态里的 DD 位。
+  // 如果不设 RS，下次转回这里时，DD 位永远是 0，代码会认为队列满而死锁。
+  tx_ring[idx].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  
+  // 保存当前 buffer 指针
+  tx_bufs[idx] = buf;
+
+  // Update the Transmit Descriptor Tail
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
@@ -116,6 +166,40 @@ e1000_recv(void)
   // Create and deliver a buf for each packet (using net_rx()).
   //
 
+  // acquire(&e1000_lock);
+
+  // locate the next descriptor to check
+  int idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  // Process all received packets in a loop
+  while(rx_ring[idx].status & E1000_RXD_STAT_DD) {
+    // Deliver to Stack
+    // 获取接收到的数据长度
+    int len = rx_ring[idx].length;
+
+    // 获取当前位置的缓冲区指针
+    char *buf = rx_bufs[idx];
+
+    // 将数据包通过上层协议栈
+    net_rx(buf, len);
+
+    // Replenish
+    // 旧的 buf 已经被 net_rx 拿走了，我们需要搞一个新的空页填坑
+    buf = kalloc();
+    if (!buf)
+      panic("e1000_recv");
+      
+    // 更新bufs和描述符
+    rx_bufs[idx] = buf;
+    rx_ring[idx].addr = (uint64)buf;
+    rx_ring[idx].status = 0;
+
+    // Advance pointer
+    regs[E1000_RDT] = idx;
+    idx = (idx + 1) % RX_RING_SIZE;
+  }
+
+  // release(&e1000_lock);
 }
 
 void
