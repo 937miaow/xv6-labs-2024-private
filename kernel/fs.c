@@ -385,6 +385,7 @@ bmap(struct inode *ip, uint bn)
   uint addr, *a;
   struct buf *bp;
 
+  // 处理直接块
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0){
       addr = balloc(ip->dev);
@@ -394,8 +395,9 @@ bmap(struct inode *ip, uint bn)
     }
     return addr;
   }
-  bn -= NDIRECT;
+  bn -= NDIRECT; // 减去直接块数量
 
+  // 处理一级间接块
   if(bn < NINDIRECT){
     // Load indirect block, allocating if necessary.
     if((addr = ip->addrs[NDIRECT]) == 0){
@@ -416,6 +418,55 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  bn -= NINDIRECT; // 减去一级间接块数量
+
+  // 处理二级间接块
+  if(bn < NINDIRECT * NINDIRECT){
+    // 获取二级间接块地址，必要时分配
+    if ((addr = ip->addrs[NDIRECT + 1]) == 0)
+    {
+      addr = balloc(ip->dev);
+      if (addr == 0)
+        return 0;
+      ip->addrs[NDIRECT + 1] = addr;
+    }
+
+    // 读取二级索引表
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    // 计算在一级表中的索引 (高位)
+    uint idx_lvl2 = bn / NINDIRECT;
+    uint idx_lvl1 = bn % NINDIRECT;
+
+    if ((addr = a[idx_lvl2]) == 0)
+    {
+      // 如果指向的一级表不存在，分配它
+      addr = balloc(ip->dev);
+      if (addr){
+        a[idx_lvl2] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp); // 释放二级索引表的 buffer
+
+    // 读取一级索引表
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    if ((addr = a[idx_lvl1]) == 0)
+    {
+      // 如果数据块不存在，分配它
+      addr = balloc(ip->dev);
+      if (addr){
+        a[idx_lvl1] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp); // 释放一级索引表的 buffer
+
+    return addr;
+  }
 
   panic("bmap: out of range");
 }
@@ -429,6 +480,7 @@ itrunc(struct inode *ip)
   struct buf *bp;
   uint *a;
 
+  // 释放直接块
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -436,6 +488,7 @@ itrunc(struct inode *ip)
     }
   }
 
+  // 释放一级间接块
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
@@ -446,6 +499,37 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 释放二级间接块
+  if (ip->addrs[NDIRECT + 1])
+  {
+    // 读取二级索引块
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    uint *a = (uint *)bp->data;
+
+    // 遍历每一个一级索引块指针
+    for (int i = 0; i < NINDIRECT; i++)
+    {
+      if (a[i])
+      {
+        // 读取一级索引块
+        struct buf *bp2 = bread(ip->dev, a[i]);
+        uint *a2 = (uint *)bp2->data;
+
+        // 遍历并释放所有数据块
+        for (int j = 0; j < NINDIRECT; j++)
+        {
+          if (a2[j])
+            bfree(ip->dev, a2[j]);
+        }
+        brelse(bp2);          // 释放一级索引块的 buffer
+        bfree(ip->dev, a[i]); // 释放一级索引块本身
+      }
+    }
+    brelse(bp);                             // 释放二级索引块的 buffer
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]); // 释放二级索引块本身
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;

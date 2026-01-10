@@ -328,6 +328,50 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+  
+    // ------------ new ---------------
+    // 检查是否是软链接，且没有设置 O_NOFOLLOW
+    if (ip->type == T_SYMLINK && !(omode & O_NOFOLLOW))
+    {
+      int depth = 0;
+      // 循环处理递归软链接 (比如 A -> B -> C)
+      while (ip->type == T_SYMLINK)
+      {
+        // 防止死循环或过深递归
+        if (depth >= 10)
+        {
+          iunlockput(ip); // 释放当前的锁和引用
+          end_op();
+          return -1;
+        }
+
+        // 读取软链接中存储的目标路径
+        char target[MAXPATH];
+        int len = readi(ip, 0, (uint64)target, 0, MAXPATH);
+        if (len <= 0 || len >= MAXPATH)
+        {
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        target[len] = 0; // 确保字符串结束符
+
+        // 释放当前 inode，查找下一个 inode
+        iunlockput(ip);
+
+        // 查找目标路径的 inode
+        if ((ip = namei(target)) == 0)
+        {
+          end_op();
+          return -1; // 链接指向的路径不存在
+        }
+
+        ilock(ip); // 锁定新找到的 inode，准备下一次循环或退出
+        depth++;
+      }
+    }
+    // ------------ new end ---------------
+
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -501,5 +545,37 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64 sys_symlink(void){
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  // 获取参数：target (指向谁) 和 path (软链接放在哪)
+  if (argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+
+  // 创建一个新的 inode，类型为 T_SYMLINK
+  if ((ip = create(path, T_SYMLINK, 0, 0)) == 0)
+  {
+    end_op();
+    return -1;
+  }
+
+  // 将 target 路径写入 inode 的数据块
+  // writei(ip, is_user_space, src, offset, len)
+  if (writei(ip, 0, (uint64)target, 0, strlen(target)) != strlen(target))
+  {
+    // 写入失败处理
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }
